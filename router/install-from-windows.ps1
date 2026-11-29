@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 
 try {
-    $installer = Join-Path $PSScriptRoot 'bistu-auth-router-1.8.0.sh'
+    $installer = Join-Path $PSScriptRoot 'bistu-auth-router-1.9.0.sh'
     if (-not [IO.File]::Exists($installer)) {
         throw '请先完整解压 ZIP，然后从同一目录双击 install-from-windows.cmd。'
     }

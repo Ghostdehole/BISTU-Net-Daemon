@@ -1,6 +1,6 @@
 #  BISTU Dr.COM ePortal Auto-Daemon & Security Audit
 
-[在 OpenWrt 路由器上安装校园网守护（Windows 离线安装）](router/README.md)
+[OpenWrt 路由器安装指南](router/README.md) · [路由器版 v1.9.0 离线安装包与校验值](https://github.com/Ghostdehole/BISTU-Net-Daemon/releases/tag/router-v1.9.0)
 
 本项目针对 **北京信息科技大学 (BISTU)** 的校园网（基于 Dr.COM 计费系统），进行了一次深度的底层架构分析与网络测绘。
 本项目包含了一份关于**无线网络 (WLAN) 防火墙策略漏洞**的详细披露报告，以及一套专为该校复杂网络环境打造的**工业级自动化认证守护进程 (Daemon)**。
@@ -104,7 +104,7 @@ python bistu_drcom_daemon.py
 
 Windows 用户可先在电脑下载离线包，解压后双击安装入口；路由器端无需先能访问 GitHub。首次安装在 SSH 终端内录入本人的校园账号，已有配置将保留。
 
-[路由器安装指南、离线包及状态检查](router/README.md)
+路由器版 v1.9.0 使用独立的 `/etc/bistu_auth.dns` 解析连通性探测域名，随后可回退至局域网使用的本地 DNS，再回退至系统解析器。运行 `bistu_auth.sh --status-json`，查看 `state` 和 `dns_tier` 即可区分校园线路状态与解析来源。[安装与配置](router/README.md)
 
 ### CLI 常用诊断命令
 
@@ -145,7 +145,7 @@ logread -f -e bistu_auth
 
 ### 彻底卸载指南
 
-若路由器转让、系统重置或不再需要此功能，执行以下命令即可彻底清理，不留残余：
+以下步骤会删除守护程序、校园账号配置与自定义 DNS 清单。需要以后恢复时，请先在自己的电脑上私密备份配置和清单。
 
 ```bash
 # 1. 禁用开机自启并停止后台服务
@@ -154,11 +154,11 @@ logread -f -e bistu_auth
 
 # 2. 删除所有关联的业务与服务文件
 rm -f /etc/bistu_auth.conf
+rm -f /etc/bistu_auth.dns
 rm -f /usr/bin/bistu_auth.sh
 rm -f /etc/init.d/bistu-auth
-
-# 3. 刷新 OpenWrt RPC 服务树
-/etc/init.d/rpcd reload
+rm -f /usr/lib/bistu-auth/doh.lua
+rmdir /usr/lib/bistu-auth 2>/dev/null || true
 ```
 
 ---

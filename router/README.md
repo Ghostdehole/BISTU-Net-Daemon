@@ -10,7 +10,7 @@
 
 ## 从 Windows 安装
 
-1. 在能上网的电脑上下载 [Windows 离线包](https://github.com/Ghostdehole/BISTU-Net-Daemon/releases/download/router-v1.8.0/bistu-auth-windows-1.8.0.zip)，将 ZIP 全部解压到同一文件夹。
+1. 在能上网的电脑上取得 `bistu-auth-windows-1.9.0.zip`，将 ZIP 全部解压到同一文件夹。已发布的版本可在 [GitHub Releases](https://github.com/Ghostdehole/BISTU-Net-Daemon/releases) 下载。
 2. 若刷机后还要恢复出厂，等最后一次重置完成，先设置新的路由器管理员密码，再把电脑接到 LAN 口。双击 `install-from-windows.cmd`，输入路由器的局域网 IPv4 地址，默认是 `192.168.8.1`。需要 Windows 自带的 OpenSSH 客户端和路由器 LAN 侧 SSH。刷机后若 SSH 报主机密钥改变，先经直连 LAN 核实确实是刚重置的自己的路由器，然后再更新电脑上该地址对应的旧记录。
 3. SSH 提示的密码是路由器管理员密码。进入安装程序后，**首次安装**再按提示输入校园账号、密码，输入内容不回显。安装完成后服务将开启并设为开机自动运行。
 
@@ -18,13 +18,13 @@
 
 ## 在路由器终端安装
 
-也可以仅下载 [单文件安装脚本](https://github.com/Ghostdehole/BISTU-Net-Daemon/releases/download/router-v1.8.0/bistu-auth-router-1.8.0.sh)，通过局域网传至路由器 `/tmp`。可先在电脑上将 SHA-256 与[发行校验值](https://github.com/Ghostdehole/BISTU-Net-Daemon/releases/download/router-v1.8.0/SHA256SUMS)比对。打开交互式 root SSH 终端，执行：
+也可以使用同版本的单文件安装脚本 `bistu-auth-router-1.9.0.sh`。在电脑上将 SHA-256 与同包的 `SHA256SUMS` 比对，经局域网传至路由器 `/tmp`，然后在交互式 root SSH 终端运行以下命令。
 
 ```sh
-sh /tmp/bistu-auth-router-1.8.0.sh
+sh /tmp/bistu-auth-router-1.9.0.sh
 ```
 
-若已下载并解压项目源代码，可在项目内运行 `sh router/install.sh`。发布脚本加 `--check` 只检查内嵌文件的 Shell 语法。安装程序会检查依赖、写入范围和服务状态；重复运行可更新程序，原配置保留。
+若已下载并解压项目源代码，可在项目内运行 `sh router/install.sh`。单文件脚本加 `--check` 会检查 Shell 语法、DNS 清单和 DoH 辅助程序是否随包提供，并在有 Lua 时检查 Lua 语法。这个选项可离线运行。
 
 ## 检查是否真的连上校园网
 
@@ -48,6 +48,26 @@ logread -e bistu_auth
 设备时钟错误、门户证书不受信任、学校改用新的门户地址或返回格式时，请在校园线路上使用校方网页登录，再依据错误类型排查。如果更新已有安装，旧配置会保留。`auto`、`http`、`https` 均属于旧模式，其中旧 `https` 会跳过证书校验。干净刷机后直接使用安装程序生成的新配置。
 
 暂停守护可运行 `/etc/init.d/bistu-auth stop`；关闭开机启动可运行 `/etc/init.d/bistu-auth disable`。更新自己的配置后，运行 `/etc/init.d/bistu-auth restart`。
+
+## 为校园探测配置 DNS
+
+1.9.0 的 `verified` 模式先使用随安装包提供的 `/etc/bistu_auth.dns` 解析探测网址。这个清单只供校园认证守护使用，可以在路由器尚未收到 DHCP DNS 或尚未安装 AdGuard Home 时使用。前三行有效端点优先，余下端点在各轮检查中轮换。每轮最多尝试 8 个端点，清单查询共用约 6 秒的预算。若未取得可确认校园状态的结果，守护再尝试本机 DNS（`127.0.0.1`），最后允许 curl 使用系统解析器。凭据只会在识别出校园门户后提交到固定地址的 HTTPS 门户。
+
+运行 `bistu_auth.sh --status-json` 可同时看到校园状态和本次使用的解析途径。字段 `dns_tier` 的值为 `primary`（独立清单）、`client`（路由器 `127.0.0.1:53` 上的 DNS 服务）、`system`（curl 的系统解析）或 `none`（尚未进入探测）。路由器给 LAN 客户端提供的 dnsmasq 或 AdGuard Home 若也监听回环地址，`client` 即使用这项服务。
+
+以 root 编辑清单，每行填一个端点。普通 DNS 填服务器 IP。DoT 和 DoH 使用域名时，在同一行以空格隔开填写实际连接的 IP，供认证前直接建立连接和验证服务器证书。`#` 开头的行是注释。以下三行分别使用普通 DNS、DoT 和 DoH。
+
+```text
+223.5.5.5
+tls://dns.alidns.com 223.5.5.5
+https://dns.alidns.com/dns-query 223.5.5.5
+```
+
+预置清单还使用 `10.145.214.107 via=10.152.64.1` 标记校内 DNS。守护先确认到该服务器的路径经过指定校园接口，再核对下一跳是否为 `10.152.64.1`，或该接口的 DHCP 是否明确下发了 `10.145.214.107`。任一条件吻合才会向它查询，避免换网后误用相同的内网地址。公共服务的连接 IP 也可能调整，手改清单时应以服务商公布的地址为准。
+
+普通 DNS 需要支持源地址绑定的 `dig`，DoT 还需要 `dig` 支持 TLS 证书和主机名校验。DoH 使用固件的 curl、Lua 和随包安装的 `/usr/lib/bistu-auth/doh.lua`。缺少某个工具时，守护继续尝试当前固件支持的查询方式。校园接口仅有 IPv4 时，应保留 IPv4 上游。
+
+首次安装会创建 root 所有、权限 644 的清单。升级会补齐缺失的清单，并保留现有清单的端点顺序及权限。清单须是由 root 所有且组和其他用户都不能写入的普通文件。更新程序时保留自己的配置和清单，重新执行安装脚本即可。
 
 ## 构建与验证范围
 

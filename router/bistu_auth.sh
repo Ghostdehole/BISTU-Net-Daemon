@@ -4,7 +4,7 @@
 set -u
 umask 077
 
-SCRIPT_VERSION="1.8.0"
+SCRIPT_VERSION="1.9.0"
 
 # 1. Check dependencies & Arguments
 if [ "$#" -gt 1 ]; then
@@ -87,10 +87,173 @@ TARGET_GW=""
 WAN_DEV=""
 LOCAL_IP=""
 LOCAL_MAC=""
+DNS_TIER=none
+DNS_POOL=/etc/bistu_auth.dns
+DNS_DOH_HELPER=/usr/lib/bistu-auth/doh.lua
+case "${1:-}" in --daemon) DNS_ROUND=0 ;; *) DNS_ROUND=$$ ;; esac
 
 log() {
     logger -t "bistu_auth" "[$$] $1" 2>/dev/null || true
     echo "[$(date '+%m-%d %H:%M:%S')] [$$] $1"
+}
+
+valid_dns_host() {
+    case "$1" in ''|*[!a-zA-Z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*) return 1 ;; esac
+    [ "${#1}" -le 253 ] &&
+        printf '%s\n' "$1" | awk -F '[.]' '{for (i=1;i<=NF;i++) if (length($i)>63) exit 1}'
+}
+
+valid_dns_port() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
+
+# dig +short can include CNAMEs. nslookup and the wire decoder normalize their
+# output to one candidate address per line before calling this validator.
+first_probe_ipv4() {
+    awk -F '[.]' '
+        NF==4 && $1+0>0 && $1+0!=127 && $1+0<224 && !($1==169 && $2==254) {
+            for (i=1;i<=4;i++)
+                if ($i !~ /^[0-9]+$/ || length($i)>3 || $i+0>255 || $i ~ /^0[0-9]/) next
+            print; found=1; exit
+        }
+        END {if (!found) exit 1}
+    '
+}
+
+# Return the source address that dig can bind. Check the actual source-based
+# route without forcing oif; a lookup via the backup WAN must stay ineligible.
+dns_source() {
+    local server=$1 expected_gateway=$2 source route gateway
+    case "$server" in
+        *:*)
+            case "$server" in *[!0-9A-Fa-f:]*|::|::1|[Ff][Ff]*) return 1 ;; esac
+            route=$(ip -6 route get "$server" oif "$WAN_DEV" 2>/dev/null) || return 1
+            source=$(printf '%s\n' "$route" | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1);exit}}')
+            case "$source" in ''|*[!0-9A-Fa-f:]*) return 1 ;; esac
+            route=$(ip -6 route get "$server" from "$source" 2>/dev/null) || return 1 ;;
+        *)
+            printf '%s\n' "$server" | first_probe_ipv4 >/dev/null || return 1
+            source=$LOCAL_IP
+            route=$(ip -4 route get "$server" from "$source" 2>/dev/null) || return 1 ;;
+    esac
+    gateway=$(printf '%s\n' "$route" | awk -v dev="$WAN_DEV" '
+        NR==1 {for(i=1;i<NF;i++) {
+            if ($i=="dev" && $(i+1)==dev) valid=1
+            if ($i=="via") next_hop=$(i+1)
+        }}
+        END {if (!valid) exit 1; print next_hop}
+    ') || return 1
+    # A scoped resolver can share its private address with another network.
+    if [ -n "$expected_gateway" ] && [ "$gateway" != "$expected_gateway" ]; then
+        printf '%s\n' "$wan_dns" | grep -Fxq "$server" || return 1
+    fi
+    printf '%s\n' "$source"
+}
+
+doh_answer() (
+    local url=$1 host=$2 port=$3 server=$4 limit=$5 tmp meta
+    command -v lua >/dev/null 2>&1 && [ -r "$DNS_DOH_HELPER" ] || exit 1
+    tmp=$(mktemp -d /tmp/bistu-doh.XXXXXX) || exit 1
+    trap 'rm -f "$tmp/query" "$tmp/reply"; rmdir "$tmp"' 0
+    trap 'exit 1' HUP INT TERM
+    lua "$DNS_DOH_HELPER" encode "$probe_host" >"$tmp/query" || exit 1
+    case "$server" in *:*) server="[$server]" ;; esac
+    meta=$(curl -q -s --globoff --proto '=https' --noproxy '*' --interface "if!$WAN_DEV" \
+        --cacert /etc/ssl/certs/ca-certificates.crt \
+        --resolve "$host:$port:$server" -m "$limit" --max-filesize 65535 \
+        -H 'Accept: application/dns-message' -H 'Content-Type: application/dns-message' \
+        --data-binary "@$tmp/query" -o "$tmp/reply" -w '%{http_code} %{content_type}' "$url") || exit 1
+    meta=$(printf '%s' "${meta%%;*}" | tr 'A-Z' 'a-z')
+    [ "$meta" = '200 application/dns-message' ] || exit 1
+    lua "$DNS_DOH_HELPER" decode "$probe_host" <"$tmp/reply" | first_probe_ipv4
+)
+
+# Each data row is either a numeric classic resolver or an encrypted URL and
+# numeric bootstrap address. Never pass an unresolved @hostname to dig.
+primary_dns_answer() {
+    local endpoint=$1 bootstrap=$2 via=$3 limit=$4 server host port rest authority source answer
+    case "$via" in
+        '') ;;
+        via=?*) via=${via#via=}; case "$via" in *[!0-9A-Fa-f.:]*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+    case "$endpoint" in
+        tls://*|https://*)
+            rest=${endpoint#*://}
+            authority=${rest%%[/?#]*}
+            case "$endpoint" in
+                tls://*) [ "$rest" = "$authority" ] || return 1; port=853 ;;
+                https://*) case "$rest" in "$authority"/*) ;; *) return 1 ;; esac; port=443 ;;
+            esac
+            case "$authority" in
+                *:*) host=${authority%:*}; port=${authority##*:} ;;
+                *) host=$authority ;;
+            esac
+            valid_dns_host "$host" && valid_dns_port "$port" || return 1
+            server=${bootstrap:-$host}
+            ;;
+        *) [ -z "$bootstrap" ] || return 1; server=$endpoint ;;
+    esac
+    source=$(dns_source "$server" "$via") || return 1
+    case "$endpoint" in
+        https://*) doh_answer "$endpoint" "$host" "$port" "$server" "$limit"; return $? ;;
+        tls://*) set -- -p "$port" +tls +tls-ca=/etc/ssl/certs/ca-certificates.crt "+tls-hostname=$host" ;;
+        *) set -- ;;
+    esac
+    command -v dig >/dev/null 2>&1 || return 1
+    set -- dig -r -b "$source" "@$server" "$probe_host." A +short +tries=1 +time=1 "$@"
+    if command -v timeout >/dev/null 2>&1; then set -- timeout "$limit" "$@"; fi
+    answer=$("$@" 2>/dev/null) || return 1
+    printf '%s\n' "$answer" | first_probe_ipv4
+}
+
+primary_pool_answer() {
+    local rows endpoint bootstrap via now remaining limit address count=0
+    [ -f "$DNS_POOL" ] && [ -r "$DNS_POOL" ] && [ ! -L "$DNS_POOL" ] || return 1
+    case $(LC_ALL=C ls -ldn "$DNS_POOL" | awk '{print $3 ":" $1}') in
+        0:-????-??-?*) ;;
+        *) return 1 ;;
+    esac
+    rows=$(awk -v round="$DNS_ROUND" '
+        {sub(/#.*/,""); sub(/\r$/,"")}
+        NF && NF<=3 {rows[++n]=$0}
+        END {
+            for(i=1;i<=3 && i<=n;i++) print rows[i]
+            for(i=0;i<n-3;i++) print rows[4+(round+i)%(n-3)]
+        }
+    ' "$DNS_POOL") || return 1
+    while read -r endpoint bootstrap via; do
+        [ -n "$endpoint" ] || continue
+        case "$bootstrap" in via=*) [ -z "$via" ] || continue; via=$bootstrap; bootstrap='' ;; esac
+        now=$(monotonic_seconds) || return 1
+        count=$((count+1))
+        [ "$count" -le 8 ] || break
+        remaining=$((dns_deadline-now))
+        [ "$remaining" -gt 0 ] || break
+        limit=2
+        if [ "$count" -le 3 ] || [ "$remaining" -lt 2 ]; then limit=1; fi
+        address=$(primary_dns_answer "$endpoint" "$bootstrap" "$via" "$limit") || continue
+        printf '%s\n' "$address"; return 0
+    done <<EOF
+$rows
+EOF
+    return 1
+}
+
+router_dns_answer() {
+    local answer
+    if command -v timeout >/dev/null 2>&1 && command -v nslookup >/dev/null 2>&1; then
+        answer=$(timeout 2 nslookup -type=A "$probe_host" 127.0.0.1 2>/dev/null) || return 1
+        printf '%s\n' "$answer" | awk '
+            $1=="Name:" {answer=1;next}
+            answer && $1=="Address:" {print $2}
+            answer && $1=="Address" && $2 ~ /^[0-9]+:$/ {print $3}
+        ' | first_probe_ipv4
+    else
+        answer=$(dig -r @127.0.0.1 "$probe_host." A +short +tries=1 +time=2 2>/dev/null) || return 1
+        printf '%s\n' "$answer" | first_probe_ipv4
+    fi
 }
 
 # probe_network return codes:
@@ -99,17 +262,11 @@ log() {
 #   2 - NOT_CAMPUS
 #   3 - NEED_LOGIN
 #   4 - INCONCLUSIVE
-probe_verified() {
-    local net page status redirect authority host
-    net=$(ubus -t 4 call "network.interface.$CAMPUS_INTERFACE" status 2>/dev/null) || return 1
-    [ "$(jsonfilter -s "$net" -e '@.up')" = true ] || return 1
-    WAN_DEV=$(jsonfilter -s "$net" -e '@.l3_device')
-    LOCAL_IP=$(jsonfilter -s "$net" -e '@["ipv4-address"][0].address')
-    case "$WAN_DEV" in ''|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
-    case "$LOCAL_IP" in ''|*[!0-9.]*) return 1 ;; esac
-
-    # One credential-free HTTP probe. A timeout or an unexpected page never starts a login.
-    page=$(curl -q -4 -s -i --max-filesize 32768 -m 5 --noproxy '*' --interface "if!$WAN_DEV" "$TEST_URL") || return 4
+verified_http_probe() {
+    local limit=$1 page status redirect authority host gateway mac
+    shift
+    page=$(curl -q -4 -s -i --max-filesize 32768 -m "$limit" --noproxy '*' \
+        --interface "if!$WAN_DEV" --proto '=http,https' "$@" "$TEST_URL") || return 4
     status=$(printf '%s\n' "$page" | awk 'NR==1 {print $2; exit}')
     case "$status" in
         204) return 0 ;;
@@ -122,16 +279,58 @@ probe_verified() {
     redirect=$(printf '%s\n' "$page" | awk '{sub(/\r$/,"")} $0=="" {exit} tolower($1)=="location:" {print $2; exit}')
     case "$redirect" in http://*|https://*) ;; *) return 4 ;; esac
     authority=${redirect#*://}; authority=${authority%%[/?#]*}
-    case "$authority" in *@*) return 2 ;; esac
+    case "$authority" in *@*) return 2 ;; *:*) valid_dns_port "${authority#*:}" || return 2 ;; esac
     host=$(printf '%s' "${authority%%:*}" | tr 'A-Z' 'a-z')
     case "$host" in
-        lan.bistu.edu.cn|"$LAN_GW") TARGET_GW="$LAN_GW" ;;
-        wlan.bistu.edu.cn|"$WLAN_GW") TARGET_GW="$WLAN_GW" ;;
+        lan.bistu.edu.cn|"$LAN_GW") gateway="$LAN_GW" ;;
+        wlan.bistu.edu.cn|"$WLAN_GW") gateway="$WLAN_GW" ;;
         *) return 2 ;;
     esac
-    LOCAL_MAC=$(ip link show dev "$WAN_DEV" 2>/dev/null | awk '/link\/ether/ {print $2; exit}' | tr -d ':' | tr 'a-f' 'A-F')
-    printf '%s\n' "$LOCAL_MAC" | grep -qE '^[0-9A-F]{12}$' || return 4
+    mac=$(ip link show dev "$WAN_DEV" 2>/dev/null | awk '/link\/ether/ {print $2; exit}' | tr -d ':' | tr 'a-f' 'A-F')
+    printf '%s\n' "$mac" | grep -qE '^[0-9A-F]{12}$' || return 4
+    TARGET_GW=$gateway
+    LOCAL_MAC=$mac
     return 3
+}
+
+probe_verified() {
+    local net wan_dns rest authority probe_host probe_port dns_deadline now limit address state
+    net=$(ubus -t 4 call "network.interface.$CAMPUS_INTERFACE" status 2>/dev/null) || return 1
+    [ "$(jsonfilter -s "$net" -e '@.up')" = true ] || return 1
+    WAN_DEV=$(jsonfilter -s "$net" -e '@.l3_device')
+    LOCAL_IP=$(jsonfilter -s "$net" -e '@["ipv4-address"][0].address')
+    case "$WAN_DEV" in ''|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    printf '%s\n' "$LOCAL_IP" | first_probe_ipv4 >/dev/null || return 1
+
+    rest=${TEST_URL#*://}
+    authority=${rest%%[/?#]*}
+    case "$TEST_URL" in http://*) probe_port=80 ;; https://*) probe_port=443 ;; *) probe_port='' ;; esac
+    case "$authority" in *:*) probe_host=${authority%:*}; probe_port=${authority##*:} ;; *) probe_host=$authority ;; esac
+    # A literal address has no DNS dependency. curl handles it directly.
+    case "$probe_host" in *[!0-9.]*) ;; *) probe_host='' ;; esac
+    if valid_dns_host "$probe_host" && valid_dns_port "$probe_port"; then
+        wan_dns=$(jsonfilter -s "$net" -e '@["dns-server"][*]' 2>/dev/null) || wan_dns=''
+        now=$(monotonic_seconds) || return 4
+        dns_deadline=$((now+6))
+        address=$(primary_pool_answer)
+        DNS_ROUND=$((DNS_ROUND+1))
+        if [ -n "$address" ]; then
+            now=$(monotonic_seconds) || return 4
+            limit=$((dns_deadline-now))
+            [ "$limit" -ge 1 ] || limit=1
+            [ "$limit" -le 5 ] || limit=5
+            DNS_TIER=primary
+            verified_http_probe "$limit" --resolve "$probe_host:$probe_port:$address"; state=$?
+            [ "$state" -eq 4 ] || return "$state"
+        fi
+        if address=$(router_dns_answer); then
+            DNS_TIER=client
+            verified_http_probe 5 --resolve "$probe_host:$probe_port:$address"; state=$?
+            [ "$state" -eq 4 ] || return "$state"
+        fi
+    fi
+    DNS_TIER=system
+    verified_http_probe 5
 }
 
 probe_network() {
@@ -142,6 +341,7 @@ probe_network() {
     WAN_DEV=""
     LOCAL_IP=""
     LOCAL_MAC=""
+    DNS_TIER=none
 
     if [ "$LOGIN_SCHEME" = verified ]; then
         probe_verified
@@ -507,8 +707,8 @@ case "${1:---once}" in
             4) state="INCONCLUSIVE" ;;
             *) state="UNKNOWN" ;;
         esac
-        printf '{"state":"%s","gateway":"%s","interface":"%s","ip":"%s","mac":"%s"}\n' \
-            "$state" "${TARGET_GW:-none}" "${WAN_DEV:-none}" "${LOCAL_IP:-none}" "${LOCAL_MAC:-none}"
+        printf '{"state":"%s","gateway":"%s","interface":"%s","ip":"%s","mac":"%s","dns_tier":"%s"}\n' \
+            "$state" "${TARGET_GW:-none}" "${WAN_DEV:-none}" "${LOCAL_IP:-none}" "${LOCAL_MAC:-none}" "$DNS_TIER"
         case "$ret" in 0) exit 0;; 1) exit 10;; 2) exit 11;; 3) exit 12;; 4) exit 13;; *) exit 99;; esac
         ;;
     --once)

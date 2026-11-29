@@ -1,0 +1,44 @@
+# Campus connectivity probe resolvers; one address or URL per line.
+# An encrypted resolver is followed by its numeric bootstrap address.
+# The private campus resolver is eligible only on the recognized campus WAN.
+10.145.214.107 via=10.152.64.1
+223.5.5.5
+119.29.29.29
+https://dns.alidns.com/dns-query 223.5.5.5
+https://doh.pub/dns-query 1.12.12.12
+tls://dns.alidns.com 223.5.5.5
+tls://dot.pub 1.12.12.12
+https://1.1.1.1/dns-query 1.1.1.1
+https://dns.google/dns-query 8.8.8.8
+https://unfiltered.adguard-dns.com/dns-query 94.140.14.140
+8.8.8.8
+9.9.9.9
+223.6.6.6
+2400:3200::1
+2400:3200:baba::1
+119.28.28.28
+2402:4e00::
+2402:4e00:1::
+180.184.1.1
+180.184.2.2
+1.2.4.8
+180.76.76.76
+114.114.114.114
+114.114.115.115
+1.1.1.1
+1.0.0.1
+2606:4700:4700::1111
+2606:4700:4700::1001
+8.8.4.4
+2001:4860:4860::8888
+2001:4860:4860::8844
+9.9.9.10
+149.112.112.10
+2620:fe::10
+2620:fe::fe:10
+94.140.14.140
+94.140.14.141
+2a10:50c0::ad1:ff
+2a10:50c0::ad2:ff
+208.67.222.222
+208.67.220.220

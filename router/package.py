@@ -5,10 +5,10 @@ from pathlib import Path
 import zipfile
 
 SOURCE = Path(__file__).resolve().parent
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 SHELL_NAME = f"bistu-auth-router-{VERSION}.sh"
 ZIP_NAME = f"bistu-auth-windows-{VERSION}.zip"
-FILES = ("install.sh", "bistu_auth.sh", "bistu-auth", "bistu_auth.conf")
+FILES = ("install.sh", "bistu_auth.sh", "bistu-auth", "bistu_auth.conf", "bistu_auth.dns", "bistu_auth_doh.lua")
 
 
 def shell_installer():
@@ -20,14 +20,14 @@ case ${1:-} in ''|--check) ;; *) echo 'Usage: sh installer.sh [--check]' >&2; ex
 [ "$#" -le 1 ] || exit 2
 stage=$(mktemp -d "${TMPDIR:-/tmp}/bistu-pkg.XXXXXX")
 clean() {
-    rm -f "$stage/install.sh" "$stage/bistu_auth.sh" "$stage/bistu-auth" "$stage/bistu_auth.conf"
+    for name in @PAYLOAD_FILES@; do rm -f "$stage/$name"; done
     rmdir "$stage"
 }
 trap clean EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-''']
+'''.replace("@PAYLOAD_FILES@", " ".join(FILES))]
     for idx, name in enumerate(FILES):
         body = (SOURCE / name).read_text(encoding="utf-8").rstrip("\n") + "\n"
         sentinel = f"BISTU_AUTH_FILE_END_{idx}"
@@ -36,7 +36,10 @@ trap 'exit 143' TERM
         parts.extend([f'cat >"$stage/{name}" <<\'{sentinel}\'\n', body, sentinel + "\n"])
     parts.append('''if [ "${1:-}" = --check ]; then
     for name in install.sh bistu_auth.sh bistu-auth bistu_auth.conf; do sh -n "$stage/$name"; done
-    echo 'Installer payload syntax OK.'
+    grep -q '^[[:space:]]*[^[:space:]#]' "$stage/bistu_auth.dns" || { echo 'Missing DNS pool entries.' >&2; exit 1; }
+    [ -s "$stage/bistu_auth_doh.lua" ]
+    if command -v lua >/dev/null 2>&1; then (cd "$stage" && lua -e 'assert(loadfile("bistu_auth_doh.lua"))'); fi
+    echo 'Installer payload syntax OK. DNS pool and DoH helper included.'
     exit 0
 fi
 sh "$stage/install.sh"
